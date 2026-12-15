@@ -16,6 +16,13 @@ import contractFolio from './assets/contract-folio.webp';
 import engravedBanknote from './assets/engraved-banknote.webp';
 
 type Message = { id: string; text: string; state: 'done' | 'working' | 'attention'; detail?: string | undefined };
+type CaseNames = {
+  application: Pick<StaffCaseView['application'], 'id' | 'businessName'>;
+  relatedApplications?: Array<Pick<StaffCaseView['application'], 'id' | 'businessName'>> | undefined;
+};
+type ResultFinding = Pick<PresentedFinding, 'id' | 'findingType' | 'applicationIds' | 'facts' | 'title' | 'explanation' | 'uncertainty' | 'suggestedNextStep' | 'evidenceIds'>;
+type ResultDocument = Pick<DocumentMetadata, 'id' | 'displayFilename'>;
+
 const sizes = (size: number) => size < 1024 * 1024 ? `${Math.max(1, Math.round(size / 1024))} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
 const money = (cents: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: cents % 100 ? 2 : 0 }).format(cents / 100);
 const wait = (ms: number) => new Promise<void>(resolve => { window.setTimeout(resolve, ms); });
@@ -392,9 +399,11 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
       if (generation.current !== activeGeneration || !added) return;
       if (added.ok) {
         setMessages(current => [...current, { id: 'added', text: 'Added to Applications for review.', state: 'done' }]);
-      } else {
+      } else if (added.error.message.startsWith('Submission failed due to')) {
         setSubmissionFailure(added.error.message);
         setMessages(current => [...current, { id: 'submission', text: added.error.message, state: 'attention' }]);
+      } else {
+        setError(added.error.message);
       }
     }
   }
