@@ -29,7 +29,7 @@ export function hasLiveExplanation(result: VerificationResult): boolean {
 
 // The API key remains on the server. The request sends the selected PDF itself,
 // never the local fixture snapshot or an officer's database session token.
-export async function requestVerification(file?: File, signal?: AbortSignal): Promise<VerificationResult> {
+export async function requestVerification(file?: File, signal?: AbortSignal, onResponse?: (body: unknown) => void): Promise<VerificationResult> {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
@@ -58,6 +58,7 @@ export async function requestVerification(file?: File, signal?: AbortSignal): Pr
     if (result.source !== (file ? 'uploaded-contract' : 'server-demo') || (file && (!result.extracted || !result.comparedWith))) {
       throw new Error('The service did not confirm analysis of your selected document. No sample result was substituted.');
     }
+    onResponse?.(body);
     return result;
   } catch (error) {
     if (controller.signal.aborted) throw new Error(signal?.aborted ? 'Verification cancelled.' : 'The verification service timed out. No AI result was confirmed.');
