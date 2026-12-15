@@ -91,7 +91,9 @@ function friendlyToolSummary(event: ToolEvent): { text: string; detail?: string 
   };
 }
 
-function friendlyFinding(finding: PresentedFinding, view: StaffCaseView | null) {
+const joinNames = (names: string[]) => names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names.join('');
+
+function friendlyFinding(finding: ResultFinding, view: CaseNames | null) {
   const appNames = finding.applicationIds
     .map(id => id === view?.application.id ? view.application.businessName : view?.relatedApplications?.find(a => a.id === id)?.businessName)
     .filter((name): name is string => Boolean(name));
@@ -100,7 +102,7 @@ function friendlyFinding(finding: PresentedFinding, view: StaffCaseView | null) 
   if (finding.findingType === 'collateral_conflict') {
     const equipmentLabel = equipmentId ? `Equipment ${equipmentId}` : 'The same piece of equipment';
     const where = appNames.length >= 2
-      ? `${finding.applicationIds.length} separate loan applications (${appNames.join(' and ')})`
+      ? `${finding.applicationIds.length} separate loan applications (${joinNames(appNames)})`
       : `${finding.applicationIds.length} separate loan applications`;
     return {
       title: equipmentId
@@ -131,7 +133,7 @@ function friendlyFinding(finding: PresentedFinding, view: StaffCaseView | null) 
     const limit = typeof finding.facts?.thresholdCents === 'number' && finding.facts?.currency
       ? money(finding.facts.thresholdCents, finding.facts.currency)
       : 'the review limit';
-    const where = appNames.length >= 2 ? ` (${appNames.join(' and ')})` : '';
+    const where = appNames.length >= 2 ? ` (${joinNames(appNames)})` : '';
     return {
       title: `Connected borrowers exceed the ${limit} combined loan review limit`,
       explanation: `${finding.applicationIds.length} connected loan applications${where} request a combined total of ${total}, which is above the ${limit} limit that requires a group review.`,
@@ -149,7 +151,9 @@ function friendlyFinding(finding: PresentedFinding, view: StaffCaseView | null) 
 }
 
 function friendlyLocation(locator: string | null, pageNumber: number | null): string {
-  if (pageNumber) return `Page ${pageNumber}`;
+  const line = locator?.match(/^(?:page \d+ )?line (\d+)$/i)?.[1];
+  if (pageNumber) return line ? `Page ${pageNumber} · Line ${line}` : `Page ${pageNumber}`;
+  if (line) return `Line ${line}`;
   if (!locator) return 'Document record';
   const map: Record<string, string> = {
     '$.collateral.identifier': 'Equipment schedule · Equipment ID',
@@ -169,7 +173,7 @@ function friendlyLocation(locator: string | null, pageNumber: number | null): st
   return locator;
 }
 
-function friendlyEvidence(evidence: Evidence, source: DocumentMetadata | undefined, view: StaffCaseView | null) {
+function friendlyEvidence(evidence: Evidence, source: ResultDocument | undefined, view: CaseNames | null) {
   const isOwnApp = evidence.applicationId === view?.application.id;
   const appName = isOwnApp
     ? `${view.application.businessName} (this application)`
@@ -234,6 +238,14 @@ function friendlyEvidence(evidence: Evidence, source: DocumentMetadata | undefin
   return { label, value, citation };
 }
 
+function FindingDetails({ finding, view, evidence, documents }: { finding: ResultFinding; view: CaseNames | null; evidence: readonly Evidence[]; documents: readonly ResultDocument[] }) {
+  const info = friendlyFinding(finding, view);
+  const cited = finding.evidenceIds.flatMap(id => evidence.filter(entry => entry.id === id));
+  const ordered = [...cited.filter(item => item.applicationId === view?.application.id), ...cited.filter(item => item.applicationId !== view?.application.id)];
+  return <details><summary>{info.title}</summary><p>{info.explanation}</p><p className={styles.muted}>{info.whyItMatters}</p><p className={styles.nextStep}><strong>Suggested next step:</strong> {info.nextStep}</p>{ordered.map(item => { const id = item.id; const shown = friendlyEvidence(item, documents.find(entry => entry.id === item.documentId), view); return <blockquote key={id}><p><strong>{shown.label}:</strong> {shown.value}</p><cite>{shown.citation}</cite></blockquote>; })}</details>;
+}
+
+
 export function ContractVerification({ adapter, session }: { adapter: FrontendAdapter; session: SessionState }) {
   const [applications, setApplications] = useState<PortfolioItem[]>([]);
   const [applicationId, setApplicationId] = useState('');
@@ -246,6 +258,7 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
   const [sample, setSample] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [submissionFailure, setSubmissionFailure] = useState('');
   const [serviceResult, setServiceResult] = useState<VerificationResult | null>(null);
   const [dragging, setDragging] = useState(false);
   const [hasEnteredDesk, setHasEnteredDesk] = useState(false);
@@ -266,7 +279,7 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
     return () => { window.document.removeEventListener('pointerdown', outside); window.document.removeEventListener('keydown', escape); };
   }, []);
   useEffect(() => {
-    generation.current++; serviceRequest.current?.abort(); setToken(''); setApplications([]); setApplicationId(''); setView(null); setFile(null); setFileInfo(null); setMessages([]); setJobId(null); setDocumentId(null); setSample(false); setBusy(false); setError(''); setServiceResult(null); setHasEnteredDesk(false);
+    generation.current++; serviceRequest.current?.abort(); setToken(''); setApplications([]); setApplicationId(''); setView(null); setFile(null); setFileInfo(null); setMessages([]); setJobId(null); setDocumentId(null); setSample(false); setBusy(false); setError(''); setSubmissionFailure(''); setServiceResult(null); setHasEnteredDesk(false);
     if (!connected) return;
     return adapter.subscribePortfolio(items => { setApplications(items); setApplicationId(current => items.some(i => i.application.id === current) ? current : session.defaultApplicationId && items.some(i => i.application.id === session.defaultApplicationId) ? session.defaultApplicationId : items[0]?.application.id ?? ''); }, value => { setApplications([]); setError(value.message); });
   }, [adapter, connected, session.user?.id, session.defaultApplicationId]);
@@ -280,7 +293,7 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
   const running = busy || job?.status === 'queued' || job?.status === 'running' || (!!documentId && !jobId && document?.extractionStatus === 'pending');
   const failed = !!error || job?.status === 'failed' || job?.status === 'cancelled' || document?.extractionStatus === 'failed' || document?.extractionStatus === 'unsupported';
   const complete = job?.status === 'succeeded' || serviceResult !== null;
-  const heading = complete ? serviceResult && !hasLiveExplanation(serviceResult) ? 'Document checks finished' : 'Verification complete' : failed ? 'Verification needs attention' : running ? 'Verifying your contract' : messages.length ? 'Waiting for contract upload' : 'Verify a loan contract';
+  const heading = submissionFailure ? 'Submission failed' : complete ? serviceResult && !hasLiveExplanation(serviceResult) ? 'Document checks finished' : 'Verification complete' : failed ? 'Verification needs attention' : running ? 'Verifying your contract' : messages.length ? 'Waiting for contract upload' : 'Verify a loan contract';
   const selectedLoanName = serverVerification ? serviceResult?.extracted?.businessName ?? 'Your uploaded contract' : applications.find(item => item.application.id === applicationId)?.application.businessName ?? 'Loan application';
   const shortLoanName = selectedLoanName.split(/\s+/).slice(0, 2).join(' ');
   const coverActive = !hasEnteredDesk && connected && !file && !messages.length && !jobId && !documentId && !running && !failed && !complete;
@@ -328,7 +341,7 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
   }, [documentId, document?.extractionStatus, jobId]);
 
   function reset() {
-    generation.current++; serviceRequest.current?.abort(); serviceRequest.current = null; requestedDocument.current = null; setFile(null); setFileInfo(null); setMessages([]); setJobId(null); setDocumentId(null); setSample(false); setError(''); setBusy(false); setServiceResult(null); if (fileInput.current) fileInput.current.value = '';
+    generation.current++; serviceRequest.current?.abort(); serviceRequest.current = null; requestedDocument.current = null; setFile(null); setFileInfo(null); setMessages([]); setJobId(null); setDocumentId(null); setSample(false); setError(''); setSubmissionFailure(''); setBusy(false); setServiceResult(null); if (fileInput.current) fileInput.current.value = '';
   }
   function choose(selected: File | undefined) {
     if (!selected || running) return;
@@ -337,12 +350,12 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
   async function verify() {
     if (!file || !applicationId || running) return;
     enterDesk(false);
-    const activeGeneration = ++generation.current; setBusy(true); setError(''); setMessages([{ id: 'file', text: 'Checking the selected file…', state: 'working' }]);
+    const activeGeneration = ++generation.current; setBusy(true); setError(''); setSubmissionFailure(''); setMessages([{ id: 'file', text: 'Checking the selected file…', state: 'working' }]);
     try {
       if (serverVerification && !/\.pdf$/i.test(file.name)) throw new Error('The AI upload service currently reads text PDFs only. DOCX and scanned documents are not supported yet.');
       const info = await inspectContractFile(file); if (generation.current !== activeGeneration) return;
       setFileInfo(info); setMessages([{ id: 'file', text: `${info.format} selected: ${info.name}`, detail: `${sizes(info.size)} · File format checked`, state: 'done' }]);
-      if (serverVerification) { await runService(activeGeneration, file); return; }
+      if (serverVerification) { await runService(activeGeneration, file, info.sha256); return; }
       if (adapter.mode === 'fixture') throw new Error('Live AI upload is not configured in this local build. Your PDF was not uploaded and no sample result was substituted.');
       if (!adapter.uploadContract) {
         setMessages(current => [...current, { id: 'intake', text: 'The contract upload service is not connected yet.', detail: 'Your file has not been uploaded. Please contact your support team to connect the upload service.', state: 'attention' }]);
@@ -355,14 +368,15 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
     } catch (value) { if (generation.current === activeGeneration) { setError(value instanceof Error ? value.message : 'The contract could not be received.'); setMessages(current => current.map(item => item.state === 'working' ? { ...item, state: 'attention' } : item)); } }
     finally { if (generation.current === activeGeneration) setBusy(false); }
   }
-  async function runService(activeGeneration: number, selected?: File) {
+  async function runService(activeGeneration: number, selected?: File, fileSha256?: string) {
     const controller = new AbortController();
     serviceRequest.current?.abort(); serviceRequest.current = controller;
     setMessages(current => [...current, {
       id: 'service', text: selected ? 'Sending your PDF to the verification worker.' : 'Asking the worker to check the sample case.',
       detail: selected ? 'Waiting for extraction, demo-loan comparison and AI explanation. Individual stages are not reported while the worker runs.' : 'Uses the server sample, not an uploaded contract.', state: 'working',
     }]);
-    const result = await requestVerification(selected, controller.signal);
+    let responseBody: unknown;
+    const result = await requestVerification(selected, controller.signal, body => { responseBody = body; });
     if (generation.current !== activeGeneration) return;
     setServiceResult(result);
     const returned: Message[] = [{ id: 'service', text: 'The verification worker returned a result.', state: 'done' }];
@@ -373,6 +387,16 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
     if (result.comparedWith) returned.push({ id: 'compared', text: `Compared with ${result.comparedWith.length} synthetic demo loans.`, detail: 'This comparison uses the server demo dataset, not live cloud database records.', state: result.comparedWith.length ? 'done' : 'attention' });
     returned.push({ id: 'ai', text: hasLiveExplanation(result) ? 'Live AI explanation received.' : result.executionMode === 'fixture' ? 'Live AI was not used. These are deterministic check results.' : 'The AI explanation failed or was not returned. These are deterministic check results.', detail: hasLiveExplanation(result) ? result.model : 'No successful live AI explanation is confirmed.', state: hasLiveExplanation(result) ? 'done' : 'attention' });
     setMessages(current => [...current.filter(item => item.id !== 'service'), ...returned]);
+    if (selected && fileSha256) {
+      const added = await adapter.addVerifiedUpload?.(responseBody, fileSha256);
+      if (generation.current !== activeGeneration || !added) return;
+      if (added.ok) {
+        setMessages(current => [...current, { id: 'added', text: 'Added to Applications for review.', state: 'done' }]);
+      } else {
+        setSubmissionFailure(added.error.message);
+        setMessages(current => [...current, { id: 'submission', text: added.error.message, state: 'attention' }]);
+      }
+    }
   }
   async function runSample() {
     if (!applicationId || running) return; enterDesk(false); reset(); const activeGeneration = ++generation.current; setSample(true); setBusy(true);
@@ -422,7 +446,7 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
     <WorkspaceShell adapter={adapter} session={session} applicationId={applicationId} serviceVerification={serverVerification} chromeVisible={!coverActive} mainId="verification">
     <div className={styles.deskShell}>
     <main id="verification" tabIndex={-1} className={`${styles.main} ${!coverActive ? motion.enter : ''}`} onFocusCapture={event => { if (coverActive && event.target.matches(':focus-visible')) enterDesk(false); }}>
-      <div className={styles.title}><h1 ref={deskHeading} tabIndex={-1}>{heading}</h1><p>{complete ? 'Review the returned checks and supporting evidence.' : messages.length ? 'Follow the verification as each stage reports back.' : 'Upload your contract. We’ll guide you through the checks.'}</p></div>
+      <div className={styles.title}><h1 ref={deskHeading} tabIndex={-1}>{heading}</h1><p>{submissionFailure ? 'This contract was not added to Applications.' : complete ? 'Review the returned checks and supporting evidence.' : messages.length ? 'Follow the verification as each stage reports back.' : 'Upload your contract. We’ll guide you through the checks.'}</p></div>
       {connected && !serverVerification && !coverActive && <div className={styles.loanToolbar}><label>Loan application<select disabled={running || !!documentId || !!jobId} value={applicationId} onChange={event => { reset(); setApplicationId(event.target.value); }}>{applications.map(item => <option key={item.application.id} value={item.application.id}>{item.application.businessName}</option>)}</select></label><span><Icon name="folder" size={16} />Commercial Facility</span><button onClick={() => adapter.disconnect()}>{adapter.mode === 'fixture' ? 'Pause demo' : 'Sign out'}</button></div>}
       {!connected ? !canConnect ? <section className={styles.connection}><h2>{adapter.mode === 'fixture' ? 'Demo connection paused' : 'Connection unavailable'}</h2><p>{adapter.mode === 'fixture' ? 'Reconnect to continue with the synthetic verification demo.' : session.message ?? 'Retry the authorized connection before continuing.'}</p><button className={styles.primary} onClick={() => adapter.retry()}>Retry connection</button></section> : <section className={styles.connection}><h2>Connect your bank session</h2><p>{session.message ?? 'Use your individually authorized officer session.'}</p><form onSubmit={event => { event.preventDefault(); adapter.connect?.(uri, database, token); }}><label>Database endpoint<input required value={uri} onChange={e => setUri(e.target.value)} /></label><label>Database name<input required value={database} onChange={e => setDatabase(e.target.value)} /></label><label>Individual session token<input required type="password" autoComplete="off" value={token} onChange={e => setToken(e.target.value)} /></label><button className={styles.primary} disabled={session.status === 'connecting'}>Connect authorized session</button></form>{session.status === 'disconnected' && <button onClick={() => adapter.retry()}>Retry connection</button>}</section> : <>
         {!jobId && !documentId && !messages.length && <section className={`${styles.upload} ${dragging ? styles.dragging : ''}`} aria-label="Contract upload" onDragOver={e => { e.preventDefault(); if (!running) setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={e => { e.preventDefault(); setDragging(false); if (e.dataTransfer.files.length > 1) { setError('Select one contract at a time.'); return; } choose(e.dataTransfer.files[0]); }}>
@@ -434,6 +458,7 @@ export function ContractVerification({ adapter, session }: { adapter: FrontendAd
         {file && messages.length > 0 && <div className={styles.fileSummary}><Icon name="document" size={22} /><div><strong>{file.name}</strong><small>{fileInfo?.format ?? 'Selected file'} · {sizes(file.size)}</small></div></div>}
         {adapter.contractUploadNeedsReconciliation?.(applicationId) && <div className={styles.reconcile}><p>A previous upload needs confirmation before another file can be sent.</p><button disabled={busy} onClick={() => { setBusy(true); const activeGeneration = generation.current; void adapter.reconcileContractUpload?.(applicationId).then(id => { if (generation.current === activeGeneration) { setDocumentId(id); setError(''); setMessages(current => [...current.filter(item => item.id !== 'intake'), { id: 'intake', text: id ? 'Your contract has been received.' : 'The previous file was not received. You can choose it again.', state: id ? 'done' : 'attention' }]); } }).catch(value => { if (generation.current === activeGeneration) setError(value instanceof Error ? value.message : 'Upload outcome is still unconfirmed.'); }).finally(() => { if (generation.current === activeGeneration) setBusy(false); }); }}>Check previous upload</button></div>}
         {stream.length > 0 && <section className={styles.pipeline} aria-label="Verification progress"><div className={styles.pipelineHeading}><h2>Verification updates</h2><span>{serverVerification ? sample ? 'Server sample' : 'Uploaded PDF analysis' : sample ? 'Sample run' : adapter.mode === 'live' ? 'Connected workspace' : 'Sample workspace'}</span></div><div role="log" aria-live="polite" aria-relevant="additions text" aria-label="Verification messages"><ol className={styles.messages}>{stream.map(item => <li key={item.id}><span className={`${styles.messageIcon} ${styles[item.state]}`}><Icon name={item.state === 'done' ? 'check' : item.state === 'attention' ? 'alert' : 'clock'} size={17} /></span><div><p>{item.text}</p>{item.detail && <small>{item.detail}</small>}</div></li>)}</ol></div></section>}
+        {submissionFailure && <div className={styles.submissionFailed} role="alert"><p>{submissionFailure}</p><p>This is not a fraud verdict.</p></div>}
         {serviceResult && <VerificationResults result={serviceResult} />}
         {complete && !serviceResult && <section className={styles.result}><div><Icon name={currentFindings.length ? 'alert' : 'check'} size={22} /><h2>{currentFindings.length ? `${currentFindings.length} item${currentFindings.length === 1 ? ' needs' : 's need'} review` : 'No concerns returned by these checks'}</h2></div><p>{sample ? 'These are results from the synthetic sample case.' : 'Review the supporting evidence before making a decision.'} Verification does not approve a loan.</p>{currentFindings.map(finding => { const info = friendlyFinding(finding, view); return <details key={finding.id}><summary>{info.title}</summary><p>{info.explanation}</p><p className={styles.muted}>{info.whyItMatters}</p><p className={styles.nextStep}><strong>Suggested next step:</strong> {info.nextStep}</p>{finding.evidenceIds.map(id => { const evidence = view?.evidence.find(item => item.id === id); const source = view?.documents.find(item => item.id === evidence?.documentId); if (!evidence) return null; const item = friendlyEvidence(evidence, source, view); return <blockquote key={id}><p><strong>{item.label}:</strong> {item.value}</p><cite>{item.citation}</cite></blockquote>; })}</details>; })}</section>}
         {(complete || failed || (messages.length > 0 && !running)) && <button className={styles.newRun} disabled={running} onClick={reset}>New verification</button>}
